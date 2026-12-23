@@ -7,93 +7,124 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
-import com.google.gson.Gson
-import com.google.gson.annotations.SerializedName
-import java.text.SimpleDateFormat
-import java.util.*
+import okhttp3.Request
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
-sealed class DownloadState {
-    data object Idle : DownloadState()
-    data object Downloading : DownloadState()
-    data class Success(val fileName: String) : DownloadState()
-    data class Error(val message: String) : DownloadState()
-}
-
-data class DownloadHistoryItem(
-    val title: String,
-    val url: String,
-    val quality: String,
-    val isAudio: Boolean,
-    val date: String
+data class DownloadItem(
+    val id: String = "",
+    val url: String = "",
+    val title: String = "",
+    val progress: Float = 0f,
+    val status: DownloadStatus = DownloadStatus.IDLE,
+    val filePath: String = ""
 )
 
+enum class DownloadStatus {
+    IDLE, DOWNLOADING, COMPLETED, FAILED
+}
+
 class MainViewModel : ViewModel() {
-    private val _downloadState = MutableStateFlow<DownloadState>(DownloadState.Idle)
-    val downloadState: StateFlow<DownloadState> = _downloadState.asStateFlow()
+    private val _downloads = MutableStateFlow<List<DownloadItem>>(emptyList())
+    val downloads: StateFlow<List<DownloadItem>> = _downloads.asStateFlow()
 
-    private val _progress = MutableStateFlow(0)
-    val progress: StateFlow<Int> = _progress.asStateFlow()
+    private val _urlInput = MutableStateFlow("")
+    val urlInput: StateFlow<String> = _urlInput.asStateFlow()
 
-    private val _selectedQuality = MutableStateFlow("أفضل جودة")
-    val selectedQuality: StateFlow<String> = _selectedQuality.asStateFlow()
+    private val _isLoading = MutableStateFlow(false)
+    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
-    private val _downloadHistory = MutableStateFlow<List<DownloadHistoryItem>>(emptyList())
-    val downloadHistory: StateFlow<List<DownloadHistoryItem>> = _downloadHistory.asStateFlow()
+    private val _errorMessage = MutableStateFlow<String?>(null)
+    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    private val gson = Gson()
-    private val dateFormat = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault())
-
-    fun setQuality(quality: String) {
-        _selectedQuality.value = quality
+    fun updateUrl(url: String) {
+        _urlInput.value = url
+        _errorMessage.value = null
     }
 
-    fun startDownload(url: String) {
-        viewModelScope.launch {
-            _downloadState.value = DownloadState.Downloading
-            _progress.value = 0
+    fun startDownload(url: String, outputDir: File) {
+        if (url.isBlank()) {
+            _errorMessage.value = "الرجاء إدخال رابط الفيديو"
+            return
+        }
 
+        val downloadId = System.currentTimeMillis().toString()
+        val item = DownloadItem(
+            id = downloadId,
+            url = url,
+            title = "فيديو ${downloadId.takeLast(4)}",
+            status = DownloadStatus.IDLE
+        )
+
+        _downloads.value = _downloads.value + item
+        _isLoading.value = true
+
+        viewModelScope.launch {
             try {
-                for (i in 0..100 step 5) {
-                    _progress.value = i
-                    kotlinx.coroutines.delay(100)
+                updateDownloadStatus(downloadId, DownloadStatus.DOWNLOADING)
+
+                val request = Request.Builder().url(url).build()
+                val response = client.newCall(request).execute()
+
+                if (!response.isSuccessful) {
+                    throw Exception("فشل الاتصال: ${response.code}")
                 }
 
-                val videoId = extractVideoId(url)
-                val title = "CrowTube_${videoId ?: "video"}_${System.currentTimeMillis()}"
+                val body = response.body ?: throw Exception("محتوى فارغ")
+                val fileName = "crowtube_${downloadId.takeLast(6)}.mp4"
+                val file = File(outputDir, fileName)
 
-                _progress.value = 100
-                _downloadState.value = DownloadState.Success("${title}.mp4")
+                body.byteStream().use { input ->
+                    FileOutputStream(file).use { output ->
+                        val buffer = ByteArray(8192)
+                        var bytesRead: Int
+                        val totalBytes = body.contentLength()
+                        var downloadedBytes = 0L
 
-                val historyItem = DownloadHistoryItem(
-                    title = title,
-                    url = url,
-                    quality = _selectedQuality.value,
-                    isAudio = _selectedQuality.value == "صوت فقط MP3",
-                    date = dateFormat.format(Date())
-                )
-                _downloadHistory.value = listOf(historyItem) + _downloadHistory.value
+                        while (input.read(buffer).also { bytesRead = it } != -1) {
+                            output.write(buffer, 0, bytesRead)
+                            downloadedBytes += bytesRead
+                            if (totalBytes > 0) {
+                                val progress = downloadedBytes.toFloat() / totalBytes
+                                updateDownloadProgress(downloadId, progress)
+                            }
+                        }
+                    }
+                }
 
+                updateDownloadStatus(downloadId, DownloadStatus.COMPLETED, file.absolutePath)
             } catch (e: Exception) {
-                _downloadState.value = DownloadState.Error("فشل التحميل: ${e.message}")
+                updateDownloadStatus(downloadId, DownloadStatus.FAILED)
+                _errorMessage.value = "خطأ: ${e.message}"
+            } finally {
+                _isLoading.value = false
             }
         }
     }
 
-    private fun extractVideoId(url: String): String? {
-        val patterns = listOf(
-            Regex("""v=([a-zA-Z0-9_-]{11})"""),
-            Regex("""youtu\.be/([a-zA-Z0-9_-]{11})"""),
-            Regex("""/embed/([a-zA-Z0-9_-]{11})""")
-        )
-        for (pattern in patterns) {
-            pattern.find(url)?.groupValues?.get(1)?.let { return it }
+    fun clearError() {
+        _errorMessage.value = null
+    }
+
+    fun clearHistory() {
+        _downloads.value = emptyList()
+    }
+
+    private fun updateDownloadStatus(id: String, status: DownloadStatus, filePath: String = "") {
+        _downloads.value = _downloads.value.map {
+            if (it.id == id) it.copy(status = status, filePath = filePath) else it
         }
-        return null
+    }
+
+    private fun updateDownloadProgress(id: String, progress: Float) {
+        _downloads.value = _downloads.value.map {
+            if (it.id == id) it.copy(progress = progress) else it
+        }
     }
 }
