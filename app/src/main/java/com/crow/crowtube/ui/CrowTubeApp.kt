@@ -7,6 +7,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.crow.crowtube.ui.screens.DownloadScreen
+import com.crow.crowtube.ui.screens.HistoryScreen
+import com.crow.crowtube.ui.screens.SettingsScreen
 import com.crow.crowtube.viewmodel.MainViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)

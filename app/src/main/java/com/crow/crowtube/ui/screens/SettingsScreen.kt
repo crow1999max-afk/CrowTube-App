@@ -52,7 +52,7 @@ fun SettingsScreen() {
                     )
                 }
 
-                HorizontalDivider()
+                androidx.compose.material3.HorizontalDivider()
 
                 Row(
                     modifier = Modifier
